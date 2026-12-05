@@ -2859,6 +2859,141 @@ The configuration is validated on every construction and raises `SettingsError` 
 If no input supplies the complete group with non-empty string values, construction fails
 with a `SettingsError` explaining that the whole group must come from one input.
 
+## Private diagnostics (`private_diagnostics`)
+
+When the `--help` output of a settings application is shared (for example pasted into a
+support channel), the generated help text can disclose default values and literal
+choices, and error messages can echo the actual arguments that were parsed. Set
+`private_diagnostics` on `model_config` to name the fields whose values must never appear
+in CLI help, parser errors or validation diagnostics:
+
+```py
+import contextlib
+import io
+from typing import Literal
+
+from pydantic import Field, SecretStr
+
+from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        private_diagnostics=('token',),
+        cli_prog_name='example.py',
+    )
+
+    token: SecretStr = Field(description='API token')
+    mode: Literal['us', 'eu'] = Field(default='us', description='deployment mode')
+
+
+help_output = io.StringIO()
+with contextlib.redirect_stdout(help_output):
+    try:
+        CliApp.run(Settings, cli_args=['--help'])
+    except SystemExit:
+        pass
+print(help_output.getvalue())
+"""
+usage: example.py [-h] [--token VALUE] [--mode {us,eu}]
+
+options:
+  -h, --help      show this help message and exit
+  --token VALUE   API token (required)
+  --mode {us,eu}  deployment mode (default: us)
+"""
+```
+
+The protected field keeps its argument name (or string validation alias), its original
+description and its required state, but its value placeholder is shown as the static
+`VALUE` metavar and neither the generated default nor the literal choices are printed.
+Fields that are not listed keep their ordinary help text. The real values, source
+priority and validation rules are unchanged; only the diagnostics are redacted.
+
+### Configuration rules
+
+Omit the option or pass an empty tuple (`private_diagnostics=()`) to keep the default
+behaviour. When set, the value must be a tuple of **distinct top-level field names**, and
+every named field must:
+
+- be annotated as `str`, `SecretStr` or a string-only `Literal` (for example
+  `Literal['a', 'b']`);
+- have no alias, or only a single string validation alias
+  (`Field(validation_alias='api-token')`); `AliasChoices`, `AliasPath` and
+  `Field(alias=...)` are not allowed.
+
+Because diagnostics must be generated from the built-in parser, enabling
+`private_diagnostics` only supports the built-in CLI source. Passing a custom
+`CliSettingsSource` — through the `_cli_settings_source` constructor argument,
+`CliApp.run(..., cli_settings_source=...)` or `settings_customise_sources` — raises
+`SettingsError`. Use `cli_parse_args` / `CliApp.run` with plain argument lists instead.
+
+### CLI parse failures
+
+When the built-in parser cannot parse the arguments, the failure is reported with a
+static message and the usage line only; the contents of `argv` are never echoed back.
+With `cli_exit_on_error=True` (the default) the message is written to standard error and
+the process exits with status code `2`; with `cli_exit_on_error=False` a `SettingsError`
+is raised instead and nothing is written to standard error:
+
+```py
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+
+class Settings(BaseSettings, cli_exit_on_error=False):
+    model_config = SettingsConfigDict(
+        private_diagnostics=('token',),
+        cli_prog_name='example.py',
+    )
+
+    token: str
+
+
+try:
+    Settings(_cli_parse_args=['--bogus', 'super-secret'])
+except SettingsError as e:
+    print(e)
+    #> error parsing CLI: invalid command line arguments
+```
+
+### Redacted validation errors
+
+Model `ValidationError` failures are converted into a `SettingsError` while
+`private_diagnostics` is enabled. The exception exposes only an `issues` attribute: a
+list of `(field, kind)` pairs, one per underlying validation error and kept in the
+original error order. `field` is the top-level field name taken from the first element of
+the error location, resolved first by field name and then by the unique string validation
+alias; it is `None` when it cannot be resolved (for example a model-level validator).
+`kind` is `'missing'` for missing fields and `'invalid'` for every other failure. Neither
+the input values nor the original validator messages are exposed, and the original
+`ValidationError` is not part of the exception chain:
+
+```py
+from pydantic import Field, SecretStr
+
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(private_diagnostics=('token',))
+
+    token: SecretStr
+    count: int = Field(gt=0)
+
+
+try:
+    Settings(count=-1)
+except SettingsError as e:
+    print(e)
+    #> Settings validation failed for Settings with 2 issue(s).
+    print(e.issues)
+    #> [('token', 'missing'), ('count', 'invalid')]
+```
+
+Each settings class is governed by its own configuration: a class without
+`private_diagnostics` keeps raising the regular pydantic `ValidationError`, and the
+sources and validators are still called the same number of times as before.
+
 ## Customise settings sources
 
 If the default order of priority doesn't match your needs, it's possible to change it by overriding

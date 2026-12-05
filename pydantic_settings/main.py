@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, TypeVar
 
-from pydantic import ConfigDict, SecretStr
+from pydantic import ConfigDict, SecretStr, ValidationError
 from pydantic._internal._config import config_keys
 from pydantic._internal._signature import _field_name_for_signature
 from pydantic._internal._utils import deep_update, is_model_class
@@ -35,7 +35,11 @@ from .sources import (
     YamlConfigSettingsSource,
     get_subcommand,
 )
-from .sources.utils import _get_alias_names, _strip_annotated
+from .sources.utils import (
+    _get_alias_names,
+    _strip_annotated,
+    _validate_private_diagnostics,
+)
 from .utils import _lenient_issubclass
 
 T = TypeVar('T')
@@ -282,6 +286,24 @@ class SettingsConfigDict(ConfigDict, total=False):
     ``SecretStr`` field without an alias and without a default value; otherwise
     construction raises ``SettingsError``.
     """
+    private_diagnostics: tuple[str, ...]
+    """
+    Names of top-level fields whose values must never appear in CLI help text, parser
+    error output or validation error diagnostics.
+
+    For example, ``private_diagnostics=('token',)`` keeps the field's argument name,
+    alias, original description and required state in the ``--help`` output, but shows
+    ``VALUE`` as its metavar and omits generated default values and literal choices.
+    Built-in CLI parser failures are reported with a static message and the usage line
+    only, never echoing ``argv``. Model ``ValidationError`` failures are converted into a
+    ``SettingsError`` whose ``issues`` attribute only carries ``(field, kind)`` pairs.
+
+    Omit the setting or pass an empty tuple (``()``) to keep the default behaviour.
+    Every configured name must be a distinct top-level ``str``, ``SecretStr`` or
+    string-only ``Literal`` field without an alias or with a single string validation
+    alias. When enabled, only the built-in CLI source is supported: passing a custom
+    ``CliSettingsSource`` raises ``SettingsError``.
+    """
 
 
 # Extend `config_keys` by pydantic settings config keys to
@@ -373,36 +395,78 @@ class BaseSettings(BaseModel):
         _secrets_dir: PathType | None = None,
         **values: Any,
     ) -> None:
-        super().__init__(
-            **__pydantic_self__._settings_build_values(
-                values,
-                _case_sensitive=_case_sensitive,
-                _nested_model_default_partial_update=_nested_model_default_partial_update,
-                _env_prefix=_env_prefix,
-                _env_file=_env_file,
-                _env_file_encoding=_env_file_encoding,
-                _env_ignore_empty=_env_ignore_empty,
-                _env_nested_delimiter=_env_nested_delimiter,
-                _env_nested_max_split=_env_nested_max_split,
-                _env_parse_none_str=_env_parse_none_str,
-                _env_parse_enums=_env_parse_enums,
-                _cli_prog_name=_cli_prog_name,
-                _cli_parse_args=_cli_parse_args,
-                _cli_settings_source=_cli_settings_source,
-                _cli_parse_none_str=_cli_parse_none_str,
-                _cli_hide_none_type=_cli_hide_none_type,
-                _cli_avoid_json=_cli_avoid_json,
-                _cli_enforce_required=_cli_enforce_required,
-                _cli_use_class_docs_for_groups=_cli_use_class_docs_for_groups,
-                _cli_exit_on_error=_cli_exit_on_error,
-                _cli_prefix=_cli_prefix,
-                _cli_flag_prefix_char=_cli_flag_prefix_char,
-                _cli_implicit_flags=_cli_implicit_flags,
-                _cli_ignore_unknown_args=_cli_ignore_unknown_args,
-                _cli_kebab_case=_cli_kebab_case,
-                _cli_shortcuts=_cli_shortcuts,
-                _secrets_dir=_secrets_dir,
+        private_diagnostics_enabled = bool(__pydantic_self__.model_config.get('private_diagnostics'))
+        try:
+            super().__init__(
+                **__pydantic_self__._settings_build_values(
+                    values,
+                    _case_sensitive=_case_sensitive,
+                    _nested_model_default_partial_update=_nested_model_default_partial_update,
+                    _env_prefix=_env_prefix,
+                    _env_file=_env_file,
+                    _env_file_encoding=_env_file_encoding,
+                    _env_ignore_empty=_env_ignore_empty,
+                    _env_nested_delimiter=_env_nested_delimiter,
+                    _env_nested_max_split=_env_nested_max_split,
+                    _env_parse_none_str=_env_parse_none_str,
+                    _env_parse_enums=_env_parse_enums,
+                    _cli_prog_name=_cli_prog_name,
+                    _cli_parse_args=_cli_parse_args,
+                    _cli_settings_source=_cli_settings_source,
+                    _cli_parse_none_str=_cli_parse_none_str,
+                    _cli_hide_none_type=_cli_hide_none_type,
+                    _cli_avoid_json=_cli_avoid_json,
+                    _cli_enforce_required=_cli_enforce_required,
+                    _cli_use_class_docs_for_groups=_cli_use_class_docs_for_groups,
+                    _cli_exit_on_error=_cli_exit_on_error,
+                    _cli_prefix=_cli_prefix,
+                    _cli_flag_prefix_char=_cli_flag_prefix_char,
+                    _cli_implicit_flags=_cli_implicit_flags,
+                    _cli_ignore_unknown_args=_cli_ignore_unknown_args,
+                    _cli_kebab_case=_cli_kebab_case,
+                    _cli_shortcuts=_cli_shortcuts,
+                    _secrets_dir=_secrets_dir,
+                )
             )
+        except ValidationError as error:
+            if not private_diagnostics_enabled:
+                raise
+            # Convert the validation error into a redacted SettingsError without
+            # keeping the original exception (and its input values) in the chain.
+            settings_error = __pydantic_self__._settings_private_validation_error(__pydantic_self__.__class__, error)
+            settings_error.__suppress_context__ = True
+            raise settings_error from None
+
+    @staticmethod
+    def _settings_private_validation_error(settings_cls: type[BaseSettings], error: ValidationError) -> SettingsError:
+        """
+        Convert a model ``ValidationError`` into a ``SettingsError`` that only exposes
+        ``(field, kind)`` diagnostics, never the input values or validator messages.
+        """
+        # Resolve the first loc entry back to a top-level field name: first by field
+        # name, then by the unique string validation aliases; anything unresolvable
+        # (alias paths, nested model names, etc.) becomes ``None``. String validation
+        # aliases are guaranteed unique by the configuration validation.
+        alias_to_field: dict[str, str] = {
+            field_info.validation_alias: field_name
+            for field_name, field_info in settings_cls.model_fields.items()
+            if isinstance(field_info.validation_alias, str)
+        }
+
+        issues: list[tuple[str | None, str]] = []
+        for entry in error.errors():
+            loc = entry.get('loc') or ()
+            first = loc[0] if loc else None
+            if isinstance(first, str):
+                field = first if first in settings_cls.model_fields else alias_to_field.get(first)
+            else:
+                field = None
+            kind = 'missing' if entry.get('type') == 'missing' else 'invalid'
+            issues.append((field, kind))
+
+        return SettingsError(
+            f'Settings validation failed for {settings_cls.__name__} with {len(issues)} issue(s).',
+            issues=issues,
         )
 
     @classmethod
@@ -534,6 +598,10 @@ class BaseSettings(BaseModel):
 
         secrets_dir = _secrets_dir if _secrets_dir is not None else self.model_config.get('secrets_dir')
 
+        # Validate the private diagnostics configuration before any source is built.
+        private_diagnostics_fields = _validate_private_diagnostics(self.__class__)
+        private_diagnostics_enabled = private_diagnostics_fields is not None
+
         # Configure built-in sources
         default_settings = DefaultSettingsSource(
             self.__class__, nested_model_default_partial_update=nested_model_default_partial_update
@@ -580,6 +648,12 @@ class BaseSettings(BaseModel):
         custom_cli_sources = [source for source in sources if isinstance(source, CliSettingsSource)]
         if not any(custom_cli_sources):
             if isinstance(cli_settings_source, CliSettingsSource):
+                if private_diagnostics_enabled:
+                    raise SettingsError(
+                        '`private_diagnostics` is enabled, which only supports the built-in CLI source: pass '
+                        'the CLI arguments through `cli_parse_args` / `CliApp.run` instead of supplying a '
+                        'custom `CliSettingsSource`.'
+                    )
                 sources = (cli_settings_source,) + sources
             elif cli_parse_args is not None:
                 cli_settings = CliSettingsSource[Any](
@@ -604,6 +678,15 @@ class BaseSettings(BaseModel):
         # We ensure that if command line arguments haven't been parsed yet, we do so.
         elif cli_parse_args not in (None, False) and not custom_cli_sources[0].env_vars:
             custom_cli_sources[0](args=cli_parse_args)  # type: ignore
+
+        if private_diagnostics_enabled and custom_cli_sources:
+            # A CliSettingsSource reached the sources through the customise-sources
+            # hook; the built-in source is created below and never lands here.
+            raise SettingsError(
+                '`private_diagnostics` is enabled, which only supports the built-in CLI source: remove the '
+                'custom `CliSettingsSource` from `settings_customise_sources` and pass the CLI arguments '
+                'through `cli_parse_args` / `CliApp.run` instead.'
+            )
 
         self._settings_warn_unused_config_keys(sources, self.model_config)
 
@@ -706,6 +789,7 @@ class BaseSettings(BaseModel):
         protected_namespaces=('model_validate', 'model_dump', 'settings_customise_sources'),
         enable_decoding=True,
         same_source_fields=(),
+        private_diagnostics=(),
     )
 
 

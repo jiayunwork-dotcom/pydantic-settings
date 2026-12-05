@@ -6,9 +6,9 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import is_dataclass
 from enum import Enum
-from typing import Any, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
-from pydantic import BaseModel, Json, RootModel, Secret
+from pydantic import BaseModel, Json, RootModel, Secret, SecretStr
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from typing_inspection import typing_objects
@@ -16,6 +16,9 @@ from typing_inspection import typing_objects
 from ..exceptions import SettingsError
 from ..utils import _lenient_issubclass
 from .types import EnvNoneType
+
+if TYPE_CHECKING:
+    from pydantic_settings.main import BaseSettings
 
 
 def _get_env_var_key(key: str, case_sensitive: bool = False) -> str:
@@ -195,6 +198,89 @@ def _is_function(obj: Any) -> bool:
     from types import BuiltinFunctionType, FunctionType
 
     return isinstance(obj, (FunctionType, BuiltinFunctionType))
+
+
+def _is_string_literal_annotation(annotation: Any) -> bool:
+    """Whether ``annotation`` is a ``Literal`` of string values only.
+
+    Unions (including ``Literal[...] | None``) and non-string literal members are
+    rejected; ``Annotated`` metadata is ignored.
+    """
+    annotation = _strip_annotated(annotation)
+    if not typing_objects.is_literal(get_origin(annotation)):
+        return False
+    return all(isinstance(member, str) for member in get_args(annotation))
+
+
+def _is_private_diagnostics_annotation(annotation: Any) -> bool:
+    """Whether a field annotation is allowed on a ``private_diagnostics`` field.
+
+    Allowed annotations are plain ``str``, ``SecretStr`` and string-only
+    ``Literal`` types.
+    """
+    annotation = _strip_annotated(annotation)
+    return annotation is str or _lenient_issubclass(annotation, SecretStr) or _is_string_literal_annotation(annotation)
+
+
+def _validate_private_diagnostics(settings_cls: type[BaseSettings]) -> tuple[str, ...] | None:
+    """
+    Validate the ``private_diagnostics`` config for a settings class.
+
+    Returns the tuple of protected field names when the feature is enabled, or
+    ``None`` when it is omitted or set to an empty tuple. Raises ``SettingsError``
+    for any invalid configuration.
+    """
+    raw = settings_cls.model_config.get('private_diagnostics')
+    if not raw:
+        return None
+
+    if not isinstance(raw, tuple):
+        raise SettingsError(
+            f'Invalid `private_diagnostics` for {settings_cls.__name__}: expected a tuple of distinct '
+            f'top-level field names, got {type(raw).__name__!r}.'
+        )
+
+    protected_fields = raw
+    if len(set(protected_fields)) != len(protected_fields):
+        raise SettingsError(
+            f'Invalid `private_diagnostics` for {settings_cls.__name__}: the tuple must contain distinct '
+            f'field names, got {protected_fields!r}.'
+        )
+
+    for field_name in protected_fields:
+        if not isinstance(field_name, str):
+            raise SettingsError(
+                f'Invalid `private_diagnostics` for {settings_cls.__name__}: every entry must be a field '
+                f'name string, got {field_name!r} ({type(field_name).__name__}).'
+            )
+
+        field_info = settings_cls.model_fields.get(field_name)
+        if field_info is None:
+            raise SettingsError(
+                f'Invalid `private_diagnostics` for {settings_cls.__name__}: {field_name!r} is not a '
+                f'top-level field of the settings model.'
+            )
+
+        if field_info.alias is not None:
+            raise SettingsError(
+                f'Invalid `private_diagnostics` for {settings_cls.__name__}: field {field_name!r} must not '
+                f'define a serialization/validation alias (alias={field_info.alias!r}).'
+            )
+
+        validation_alias = field_info.validation_alias
+        if validation_alias is not None and not isinstance(validation_alias, str):
+            raise SettingsError(
+                f'Invalid `private_diagnostics` for {settings_cls.__name__}: field {field_name!r} may only '
+                f'use a single string validation alias, got {validation_alias!r}.'
+            )
+
+        if not _is_private_diagnostics_annotation(field_info.annotation):
+            raise SettingsError(
+                f'Invalid `private_diagnostics` for {settings_cls.__name__}: field {field_name!r} must be '
+                f'annotated as `str`, `SecretStr` or a string `Literal`, got {field_info.annotation!r}.'
+            )
+
+    return protected_fields
 
 
 __all__ = [

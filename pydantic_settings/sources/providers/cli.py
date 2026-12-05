@@ -64,6 +64,7 @@ from ..utils import (
     _get_model_fields,
     _is_function,
     _strip_annotated,
+    _validate_private_diagnostics,
     parse_env_vars,
 )
 from .env import EnvSettingsSource
@@ -73,11 +74,20 @@ if TYPE_CHECKING:
 
 
 class _CliInternalArgParser(ArgumentParser):
-    def __init__(self, cli_exit_on_error: bool = True, **kwargs: Any) -> None:
+    def __init__(self, cli_exit_on_error: bool = True, private_diagnostics: bool = False, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._cli_exit_on_error = cli_exit_on_error
+        self._private_diagnostics = private_diagnostics
 
     def error(self, message: str) -> NoReturn:
+        if self._private_diagnostics:
+            # Never echo the parsed argv: report a static error message and the
+            # usage line only.
+            static_message = 'error parsing CLI: invalid command line arguments'
+            if not self._cli_exit_on_error:
+                raise SettingsError(static_message)
+            self.print_usage(sys.stderr)
+            self.exit(2, f'{static_message}\n')
         if not self._cli_exit_on_error:
             raise SettingsError(f'error parsing CLI: {message}')
         super().error(message)
@@ -373,6 +383,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             cli_shortcuts if cli_shortcuts is not None else settings_cls.model_config.get('cli_shortcuts', None)
         )
 
+        protected_fields = _validate_private_diagnostics(settings_cls)
+        self.private_diagnostics_enabled = protected_fields is not None
+        self.private_diagnostics_fields: tuple[str, ...] = protected_fields or ()
+        if self.private_diagnostics_enabled and root_parser is not None:
+            raise SettingsError(
+                'A custom `root_parser` cannot be used when `private_diagnostics` is enabled: only the '
+                'built-in CLI source is supported.'
+            )
+
         case_sensitive = case_sensitive if case_sensitive is not None else True
         if not case_sensitive and root_parser is not None:
             raise SettingsError('Case-insensitive matching is only supported on the internal root parser')
@@ -389,6 +408,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         root_parser = (
             _CliInternalArgParser(
                 cli_exit_on_error=self.cli_exit_on_error,
+                private_diagnostics=self.private_diagnostics_enabled,
                 prog=self.cli_prog_name,
                 description=None if settings_cls.__doc__ is None else dedent(settings_cls.__doc__),
                 formatter_class=formatter_class,
@@ -957,10 +977,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     )
             else:
                 flag_prefix: str = self._cli_flag_prefix
+                is_private = model is self.settings_cls and field_name in self.private_diagnostics_fields
                 arg.kwargs['dest'] = arg.dest
                 arg.kwargs['default'] = CLI_SUPPRESS
-                arg.kwargs['help'] = self._help_format(field_name, field_info, model_default, is_model_suppressed)
-                arg.kwargs['metavar'] = self._metavar_format(field_info.annotation)
+                arg.kwargs['help'] = self._help_format(
+                    field_name, field_info, model_default, is_model_suppressed, is_private=is_private
+                )
+                arg.kwargs['metavar'] = 'VALUE' if is_private else self._metavar_format(field_info.annotation)
                 arg.kwargs['required'] = (
                     self.cli_enforce_required and field_info.is_required() and model_default is PydanticUndefined
                 )
@@ -975,7 +998,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
                 if _CliPositionalArg in field_info.metadata:
                     arg_names, flag_prefix = self._convert_positional_arg(
-                        arg.kwargs, field_info, arg.preferred_alias, model_default
+                        arg.kwargs,
+                        field_info,
+                        arg.preferred_alias,
+                        model_default,
+                        is_private=is_private,
                     )
 
                 self._convert_bool_flag(arg.kwargs, field_info, model_default)
@@ -1025,12 +1052,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 kwargs['action'] = BooleanOptionalAction
 
     def _convert_positional_arg(
-        self, kwargs: dict[str, Any], field_info: FieldInfo, preferred_alias: str, model_default: Any
+        self,
+        kwargs: dict[str, Any],
+        field_info: FieldInfo,
+        preferred_alias: str,
+        model_default: Any,
+        is_private: bool = False,
     ) -> tuple[list[str], str]:
         flag_prefix = ''
         arg_names = [kwargs['dest']]
         kwargs['default'] = PydanticUndefined
-        kwargs['metavar'] = _CliArg.get_kebab_case(preferred_alias.upper(), self.cli_kebab_case)
+        kwargs['metavar'] = (
+            'VALUE' if is_private else _CliArg.get_kebab_case(preferred_alias.upper(), self.cli_kebab_case)
+        )
 
         # Note: CLI positional args are always strictly required at the CLI. Therefore, use field_info.is_required in
         # conjunction with model_default instead of the derived kwargs['required'].
@@ -1247,11 +1281,28 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return self._metavar_format_recurse(obj).replace(', ', ',')
 
     def _help_format(
-        self, field_name: str, field_info: FieldInfo, model_default: Any, is_model_suppressed: bool
+        self,
+        field_name: str,
+        field_info: FieldInfo,
+        model_default: Any,
+        is_model_suppressed: bool,
+        is_private: bool = False,
     ) -> str:
         _help = field_info.description if field_info.description else ''
         if is_model_suppressed or self._is_field_suppressed(field_info):
             return CLI_SUPPRESS
+
+        if is_private:
+            # Private diagnostics fields keep their original description and required
+            # state, but never expose generated defaults or literal choices.
+            if (
+                field_info.is_required()
+                and model_default in (PydanticUndefined, None)
+                and _CliPositionalArg not in field_info.metadata
+            ):
+                ifdef = 'ifdef: ' if model_default is None else ''
+                _help += f' ({ifdef}required)' if _help else f'({ifdef}required)'
+            return _help.replace('%', '%%') if issubclass(type(self._root_parser), ArgumentParser) else _help
 
         if field_info.is_required() and model_default in (PydanticUndefined, None):
             if _CliPositionalArg not in field_info.metadata:
