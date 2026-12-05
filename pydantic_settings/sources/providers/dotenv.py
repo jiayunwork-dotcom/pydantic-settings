@@ -70,8 +70,11 @@ class DotEnvSettingsSource(EnvSettingsSource):
         case_sensitive: bool = False,
         ignore_empty: bool = False,
         parse_none_str: str | None = None,
+        interpolate: bool = True,
     ) -> Mapping[str, str | None]:
-        file_vars: dict[str, str | None] = dotenv_values(file_path, encoding=encoding or 'utf8')
+        file_vars: dict[str, str | None] = dotenv_values(
+            file_path, encoding=encoding or 'utf8', interpolate=interpolate
+        )
         return parse_env_vars(file_vars, case_sensitive, ignore_empty, parse_none_str)
 
     def _read_env_file(
@@ -85,6 +88,51 @@ class DotEnvSettingsSource(EnvSettingsSource):
             ignore_empty=self.env_ignore_empty,
             parse_none_str=self.env_parse_none_str,
         )
+
+    def _read_group_env_file(self, file_path: Path) -> Mapping[str, str | None]:
+        """
+        Read one `.env` file for atomic same-source group resolution.
+
+        Quotes and the usual case/empty/none handling follow the regular dotenv
+        rules, but variable references are not interpolated so that values such as
+        ``${TOKEN}`` are kept as literal text belonging to this one file generation.
+        """
+        return self._static_read_env_file(
+            file_path,
+            encoding=self.env_file_encoding,
+            case_sensitive=self.case_sensitive,
+            ignore_empty=self.env_ignore_empty,
+            parse_none_str=self.env_parse_none_str,
+            interpolate=False,
+        )
+
+    def _same_source_group_inputs(
+        self, group_fields: tuple[str, ...], source_state: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        # Each configured `.env` file is an independent input; files later in the
+        # `env_file` sequence have higher priority.
+        env_files = self.env_file
+        if env_files is None:
+            return []
+
+        if isinstance(env_files, (str, os.PathLike)):
+            env_files = [env_files]
+
+        candidates: list[dict[str, Any]] = []
+        for env_file in env_files:
+            env_path = Path(env_file).expanduser()
+            candidate: dict[str, Any] = {field_name: None for field_name in group_fields}
+            if env_path.is_file():
+                file_vars = self._read_group_env_file(env_path)
+                for field_name in group_fields:
+                    field = self.settings_cls.model_fields[field_name]
+                    _, env_name, _ = self._extract_field_info(field, field_name)[0]
+                    candidate[field_name] = file_vars.get(env_name)
+            candidates.append(candidate)
+
+        # The coordinator walks inputs from highest to lowest priority.
+        candidates.reverse()
+        return candidates
 
     def _read_env_files(self) -> Mapping[str, str | None]:
         env_files = self.env_file

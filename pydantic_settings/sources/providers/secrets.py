@@ -121,5 +121,33 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
 
         return None, field_key, value_is_complex
 
+    def _same_source_group_inputs(
+        self, group_fields: tuple[str, ...], source_state: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        # Each configured secrets directory is an independent input; directories later
+        # in `secrets_dir` have higher priority (mirroring `get_field_value`).
+        secrets_paths = getattr(self, 'secrets_paths', None)
+        if not secrets_paths:
+            return []
+
+        candidates: list[dict[str, Any]] = []
+        for secrets_path in reversed(secrets_paths):
+            # If `secrets_path` is a symlink swapped atomically by the publisher, pin
+            # the link target to one concrete generation directory for the whole group.
+            # Every group file is then read from that same immutable generation, so a
+            # rotation during construction can neither mix two generations nor make the
+            # input disappear just because the link switched.
+            generation_dir = secrets_path.resolve()
+            candidate: dict[str, Any] = {field_name: None for field_name in group_fields}
+            for field_name in group_fields:
+                field = self.settings_cls.model_fields[field_name]
+                _, env_name, _ = self._extract_field_info(field, field_name)[0]
+                secret_path = self.find_case_path(generation_dir, env_name, self.case_sensitive)
+                if secret_path is not None and secret_path.is_file():
+                    candidate[field_name] = secret_path.read_text().strip()
+            candidates.append(candidate)
+
+        return candidates
+
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(secrets_dir={self.secrets_dir!r})'

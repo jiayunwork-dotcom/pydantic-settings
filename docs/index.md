@@ -2578,6 +2578,287 @@ the selected value is determined as follows (in descending order of priority):
 5. Variables loaded from the secrets directory.
 6. The default field values for the `Settings` model.
 
+The priority order is per *field*. When credentials are rotated one field at a time,
+two related fields can end up coming from different inputs; see
+[Atomic groups from one source](#atomic-groups-from-one-source-same_source_fields)
+for a way to keep such fields together.
+
+## Atomic groups from one source (`same_source_fields`)
+
+When rotating service credentials, the new account is sometimes read from a
+higher-priority input (a new `.env` file or a process environment variable) while the
+matching token is still read from an older input (the previous `.env` file or a secrets
+directory). With ordinary per-field merging, `account` and `token` can therefore be
+combined from two different generations of the credentials.
+
+Set `same_source_fields` on `model_config` to declare fields that must always be loaded
+as one atomic group from a single input:
+
+```py
+from pydantic import SecretStr
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class CredentialSettings(BaseSettings):
+    model_config = SettingsConfigDict(same_source_fields=('account', 'token'))
+
+    account: str
+    token: SecretStr
+```
+
+Omit the option or pass an empty tuple (`same_source_fields=()`) to keep the default
+per-field merging behaviour. Every other value must be a tuple containing at least two
+distinct field names, and each name must point to a top-level `str` or `SecretStr`
+field that has no alias and no default value (constraints such as `Field(min_length=...)`
+are allowed). Any violation raises `SettingsError` while the settings class is being
+constructed.
+
+### How inputs are counted
+
+The source order is unchanged: CLI arguments, constructor arguments, the process
+environment, dotenv files, secrets directories and custom sources keep their usual
+priority (see [Field value priority](#field-value-priority) and
+[Customise settings sources](#customise-settings-sources)). Within that order, every
+independent input is evaluated separately:
+
+- the arguments passed to the `Settings` constructor;
+- the process environment;
+- the parsed CLI arguments;
+- the return value of each custom source (including plain function sources);
+- **each** file listed in `env_file` individually — later files in the tuple have
+  higher priority;
+- **each** directory listed in `secrets_dir` individually — later directories in the
+  tuple have higher priority.
+
+An input is usable for the group only when it provides **all** of the group fields and
+every value is a non-empty string. The highest-priority usable input is selected and the
+whole group is taken from it; group fields are never merged across inputs. If no input
+is usable, construction raises `SettingsError`. Values taken from a usable input still
+go through normal model validation, so a constraint failure raises the usual
+`ValidationError` and the source is not retried. Fields outside the group are parsed and
+merged exactly as before.
+
+Input names and prefixes keep working as usual: with `env_prefix='cred_'` the
+environment / dotenv / secret file names are `cred_account` and `cred_token` while the
+model keys remain `account` and `token`; case sensitivity is honoured too. For `.env`
+files the group values use the same quote handling as the regular dotenv source, and
+variable references such as `${TOKEN}` are kept as literal text for the group rather
+than expanded.
+
+### Multiple `.env` files
+
+Each `.env` file is its own input. In the example below the later file carries the
+complete rotated pair, so both fields come from `.env.rotated` even though the earlier
+file also defines them. The unrelated `app_name` field keeps the usual last-file-wins
+merge.
+
+```py
+import tempfile
+from pathlib import Path
+
+from pydantic import SecretStr
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp_path = Path(tmp)
+    (tmp_path / '.env').write_text(
+        "ACCOUNT='old-account'\nTOKEN='old-token'\nAPP_NAME=old-app\n"
+    )
+    (tmp_path / '.env.rotated').write_text(
+        "ACCOUNT='new-account'\nTOKEN='new-token'\nAPP_NAME=new-app\n"
+    )
+
+    class CredentialSettings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=(tmp_path / '.env', tmp_path / '.env.rotated'),
+            same_source_fields=('account', 'token'),
+        )
+
+        account: str
+        token: SecretStr
+        app_name: str
+
+    settings = CredentialSettings()
+
+print(settings.account)
+#> new-account
+print(settings.token.get_secret_value())
+#> new-token
+print(settings.app_name)
+#> new-app
+```
+
+A higher-priority file that does not contain the whole group (for example the rotated
+account but not the token) is simply not a usable group input; the complete lower-priority
+file supplies the pair. The two fields are never split between the partial file and the
+complete one.
+
+```py
+import tempfile
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp_path = Path(tmp)
+    (tmp_path / '.env').write_text('ACCOUNT=old-account\nTOKEN=old-token\n')
+    (tmp_path / '.env.rotation').write_text('ACCOUNT=new-account\n')
+
+    class CredentialSettings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=(tmp_path / '.env', tmp_path / '.env.rotation'),
+            same_source_fields=('account', 'token'),
+        )
+
+        account: str
+        token: str
+
+    settings = CredentialSettings()
+
+print(settings.account)
+#> old-account
+print(settings.token)
+#> old-token
+```
+
+### Multiple secrets directories and symlink rotation
+
+Each secrets directory is likewise one input, and the same fallback rule applies when a
+later directory only carries part of the group. A `secrets_dir` entry may be a directory
+symlink: a publisher can keep every generation directory and its contents immutable and
+atomically swap a `current` symlink with `os.replace` (or `rename`). During one
+construction the group reader pins the link target to a single generation directory and
+reads every group file from that generation, so a switch happening while the settings
+are built can neither combine two generations into one group nor make the input vanish.
+A new `Settings()` construction reads the link again.
+
+```py
+import os
+import tempfile
+from pathlib import Path
+
+from pydantic import SecretStr
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    gen1 = root / 'generations' / 'gen-1'
+    gen2 = root / 'generations' / 'gen-2'
+    gen1.mkdir(parents=True)
+    gen2.mkdir(parents=True)
+    (gen1 / 'account').write_text('account-gen-1\n')
+    (gen1 / 'token').write_text('token-gen-1\n')
+    (gen2 / 'account').write_text('account-gen-2\n')
+    (gen2 / 'token').write_text('token-gen-2\n')
+
+    current = root / 'secrets-current'
+    current.symlink_to(gen1, target_is_directory=True)
+
+    class CredentialSettings(BaseSettings):
+        model_config = SettingsConfigDict(
+            secrets_dir=current,
+            same_source_fields=('account', 'token'),
+        )
+
+        account: str
+        token: SecretStr
+
+    first = CredentialSettings()
+
+    # Atomic rotation of the symlink to the next immutable generation.
+    next_link = root / 'secrets-current.next'
+    next_link.symlink_to(gen2, target_is_directory=True)
+    os.replace(next_link, current)
+
+    second = CredentialSettings()
+
+print(first.account)
+#> account-gen-1
+print(second.token.get_secret_value())
+#> token-gen-2
+```
+
+### Custom sources
+
+A custom source's return value is itself one input, so it can provide the group just
+like any built-in source:
+
+```py
+from typing import Any
+
+from pydantic.fields import FieldInfo
+
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+
+class RotationSource(PydanticBaseSettingsSource):
+    def get_field_value(
+        self, field: FieldInfo, field_name: str
+    ) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        return {'account': 'custom-account', 'token': 'custom-token'}
+
+
+class CredentialSettings(BaseSettings):
+    model_config = SettingsConfigDict(same_source_fields=('account', 'token'))
+
+    account: str
+    token: str
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return init_settings, RotationSource(settings_cls)
+
+
+settings = CredentialSettings()
+print(settings.account)
+#> custom-account
+print(settings.token)
+#> custom-token
+```
+
+While a custom source is called, `current_state` contains the winning group from the
+highest-priority usable input among the sources that ran before it; if none of those
+sources provided a usable group, the group fields are absent from `current_state`. The
+per-source mappings exposed through `settings_sources_data` never contain the group
+fields. Each custom source is invoked exactly once per construction, and after the group
+has been selected a later custom source changing the environment or files cannot replace
+the selected pair — the next construction re-reads everything.
+
+### Invalid configuration
+
+The configuration is validated on every construction and raises `SettingsError` for:
+
+| `same_source_fields` value | Problem |
+| --- | --- |
+| omitted or `()` | Feature disabled; ordinary per-field merging |
+| `('account',)` | Fewer than two distinct field names |
+| `('account', 'account')` | No two distinct field names |
+| `['account', 'token']` | Not a tuple |
+| `('account', 'missing')` | `missing` is not a top-level model field |
+| `('account', 'token')` with `account: str = Field(alias='acct')` | Field has an alias |
+| `('account', 'token')` with `account: str = 'default'` | Field has a default value |
+| `('account', 'token')` with `account: int` | Field is not `str` or `SecretStr` |
+
+If no input supplies the complete group with non-empty string values, construction fails
+with a `SettingsError` explaining that the whole group must come from one input.
+
 ## Customise settings sources
 
 If the default order of priority doesn't match your needs, it's possible to change it by overriding

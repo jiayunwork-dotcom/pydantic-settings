@@ -121,6 +121,21 @@ class PydanticBaseSettingsSource(ABC):
         """
         return self._settings_sources_data
 
+    def _same_source_group_inputs(
+        self, group_fields: tuple[str, ...], source_state: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """
+        Return one group-field mapping for each independent input bundled by this source.
+
+        The returned mappings are ordered from the highest-priority input to the
+        lowest. The default implementation treats the source's single ``__call__``
+        result as the only input, which covers constructor arguments, the process
+        environment, the CLI and every custom source. Sources that read several
+        independent inputs (multiple ``.env`` files or secrets directories) override
+        this method to split them per file / per directory.
+        """
+        return [source_state]
+
     @abstractmethod
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         """

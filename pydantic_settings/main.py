@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, TypeVar
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, SecretStr
 from pydantic._internal._config import config_keys
 from pydantic._internal._signature import _field_name_for_signature
 from pydantic._internal._utils import deep_update, is_model_class
@@ -35,9 +35,174 @@ from .sources import (
     YamlConfigSettingsSource,
     get_subcommand,
 )
-from .sources.utils import _get_alias_names
+from .sources.utils import _get_alias_names, _strip_annotated
+from .utils import _lenient_issubclass
 
 T = TypeVar('T')
+
+#: Config value that disables atomic same-source grouping.
+SAME_SOURCE_FIELDS_DISABLED: tuple[str, ...] = ()
+
+
+def _validate_same_source_fields(settings_cls: type[BaseSettings]) -> tuple[str, ...] | None:
+    """
+    Validate the ``same_source_fields`` config for a settings class.
+
+    Returns the tuple of group field names when the feature is enabled, or ``None``
+    when it is omitted or set to an empty tuple. Raises ``SettingsError`` for any
+    invalid configuration.
+    """
+    raw = settings_cls.model_config.get('same_source_fields')
+    if raw is None or raw == SAME_SOURCE_FIELDS_DISABLED:
+        return None
+
+    if not isinstance(raw, tuple):
+        raise SettingsError(
+            f'Invalid `same_source_fields` for {settings_cls.__name__}: expected a tuple of '
+            f'field names containing at least two distinct entries, got {type(raw).__name__!r}.'
+        )
+
+    group_fields = raw
+    if len(group_fields) < 2 or len(set(group_fields)) < 2:
+        raise SettingsError(
+            f'Invalid `same_source_fields` for {settings_cls.__name__}: the tuple must contain '
+            f'at least two distinct field names, got {group_fields!r}.'
+        )
+
+    for field_name in group_fields:
+        if not isinstance(field_name, str):
+            raise SettingsError(
+                f'Invalid `same_source_fields` for {settings_cls.__name__}: every entry must be a '
+                f'field name string, got {field_name!r} ({type(field_name).__name__}).'
+            )
+
+        field_info = settings_cls.model_fields.get(field_name)
+        if field_info is None:
+            raise SettingsError(
+                f'Invalid `same_source_fields` for {settings_cls.__name__}: {field_name!r} is not '
+                f'a top-level field of the settings model.'
+            )
+
+        if field_info.alias is not None or field_info.validation_alias is not None:
+            raise SettingsError(
+                f'Invalid `same_source_fields` for {settings_cls.__name__}: field {field_name!r} '
+                f'must not define an alias (alias={field_info.alias!r}, '
+                f'validation_alias={field_info.validation_alias!r}).'
+            )
+
+        if not field_info.is_required():
+            raise SettingsError(
+                f'Invalid `same_source_fields` for {settings_cls.__name__}: field {field_name!r} '
+                f'must not have a default value.'
+            )
+
+        annotation = _strip_annotated(field_info.annotation)
+        if annotation is not str and not _lenient_issubclass(annotation, SecretStr):
+            raise SettingsError(
+                f'Invalid `same_source_fields` for {settings_cls.__name__}: field {field_name!r} '
+                f'must be annotated as `str` or `SecretStr`, got {field_info.annotation!r}.'
+            )
+
+    return group_fields
+
+
+def _usable_same_source_group(candidate: Mapping[str, Any], group_fields: tuple[str, ...]) -> dict[str, str] | None:
+    """
+    Return the group values from an input mapping when the input supplies every group
+    field as a non-empty string, otherwise ``None``.
+    """
+    group_values: dict[str, str] = {}
+    for field_name in group_fields:
+        value = candidate.get(field_name)
+        if not isinstance(value, str) or value == '':
+            return None
+        group_values[field_name] = value
+    return group_values
+
+
+def _iter_same_source_group_candidates(
+    source: object, source_state: dict[str, Any], group_fields: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """
+    Return the group mappings of every independent input contributed by ``source``,
+    ordered from highest priority to lowest.
+
+    Ordinary sources (init, environment, CLI and custom sources) contribute their
+    single ``__call__`` return value. Multi-file / multi-directory built-in sources
+    split their inputs via ``_same_source_group_inputs``.
+    """
+    if isinstance(source, PydanticBaseSettingsSource):
+        return source._same_source_group_inputs(group_fields, source_state)
+    return [source_state]
+
+
+def _merge_settings_sources(
+    sources: tuple[Any, ...],
+    same_source_group: tuple[str, ...] | None,
+    settings_cls_name: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Walk the configured sources in priority order, merge their field values and
+    resolve the atomic same-source group.
+
+    Returns the merged state (with the winning group injected) and the defaults
+    contributed by ``DefaultSettingsSource``. When grouping is enabled and no input
+    supplies the whole group as non-empty strings, raises ``SettingsError``.
+    """
+    state: dict[str, Any] = {}
+    defaults: dict[str, Any] = {}
+    states: dict[str, dict[str, Any]] = {}
+    # The single winning group, resolved atomically from the highest-priority usable
+    # input encountered while walking sources in priority order.
+    selected_group: dict[str, str] | None = None
+    group_fields = same_source_group
+
+    for source in sources:
+        if isinstance(source, PydanticBaseSettingsSource):
+            source._set_current_state(state)
+            source._set_settings_sources_data(states)
+
+        source_name = source.__name__ if hasattr(source, '__name__') else type(source).__name__
+        source_state = source()
+
+        if isinstance(source, DefaultSettingsSource):
+            defaults = source_state
+
+        if group_fields is None:
+            states[source_name] = source_state
+            state = deep_update(source_state, state)
+            continue
+
+        # Group fields never appear in the per-source data exposed to custom sources
+        # (`settings_sources_data`); they are resolved as one unit below.
+        states[source_name] = {key: value for key, value in source_state.items() if key not in group_fields}
+
+        if selected_group is None:
+            for candidate in _iter_same_source_group_candidates(source, source_state, group_fields):
+                group_values = _usable_same_source_group(candidate, group_fields)
+                if group_values is not None:
+                    selected_group = group_values
+                    break
+
+        # Merge all non-group fields with the usual per-field precedence. Group keys
+        # are excluded so the group fields can never be mixed across inputs.
+        source_merge_state = {key: value for key, value in source_state.items() if key not in group_fields}
+        state = deep_update(source_merge_state, state)
+        if selected_group is not None:
+            # The winning group is present in the aggregated state seen by the model
+            # and by every later source via `current_state`.
+            state.update(selected_group)
+
+    if group_fields is not None and selected_group is None:
+        raise SettingsError(
+            f'`same_source_fields={group_fields!r}` could not be resolved for {settings_cls_name}: '
+            f'no settings input provided all of the group fields with non-empty string values. Each of '
+            f'the constructor arguments, the process environment, the CLI arguments, every custom '
+            f'source return value, every `.env` file and every secrets directory is considered as a '
+            f'separate input, and the whole group must come from one input.'
+        )
+
+    return state, defaults
 
 
 class SettingsConfigDict(ConfigDict, total=False):
@@ -100,6 +265,23 @@ class SettingsConfigDict(ConfigDict, total=False):
 
     toml_file: PathType | None
     enable_decoding: bool
+    same_source_fields: tuple[str, ...]
+    """
+    Names of top-level fields that must be read together as one atomic group from a
+    single settings input.
+
+    For example, ``same_source_fields=('account', 'token')`` makes every construction
+    take ``account`` and ``token`` from the same input (one ``__init__`` kwargs mapping,
+    the process environment, one ``.env`` file, one secrets directory, the CLI arguments,
+    or one custom source return value). An input is usable only when it provides every
+    group field with a non-empty string value; the group is then taken wholesale from the
+    highest-priority usable input and the fields are never merged across inputs.
+
+    Omit the setting or pass an empty tuple (``()``) to keep the default per-field
+    merging behaviour. Every configured name must be a distinct top-level ``str`` or
+    ``SecretStr`` field without an alias and without a default value; otherwise
+    construction raises ``SettingsError``.
+    """
 
 
 # Extend `config_keys` by pydantic settings config keys to
@@ -425,33 +607,14 @@ class BaseSettings(BaseModel):
 
         self._settings_warn_unused_config_keys(sources, self.model_config)
 
-        if sources:
-            state: dict[str, Any] = {}
-            defaults: dict[str, Any] = {}
-            states: dict[str, dict[str, Any]] = {}
-            for source in sources:
-                if isinstance(source, PydanticBaseSettingsSource):
-                    source._set_current_state(state)
-                    source._set_settings_sources_data(states)
+        same_source_group = _validate_same_source_fields(self.__class__)
+        state, defaults = _merge_settings_sources(sources, same_source_group, self.__class__.__name__)
 
-                source_name = source.__name__ if hasattr(source, '__name__') else type(source).__name__
-                source_state = source()
+        # Strip any default values not explicity set before returning final state
+        state = {key: val for key, val in state.items() if key not in defaults or defaults[key] != val}
+        self._settings_restore_init_kwarg_names(self.__class__, init_kwargs, state)
 
-                if isinstance(source, DefaultSettingsSource):
-                    defaults = source_state
-
-                states[source_name] = source_state
-                state = deep_update(source_state, state)
-
-            # Strip any default values not explicity set before returning final state
-            state = {key: val for key, val in state.items() if key not in defaults or defaults[key] != val}
-            self._settings_restore_init_kwarg_names(self.__class__, init_kwargs, state)
-
-            return state
-        else:
-            # no one should mean to do this, but I think returning an empty dict is marginally preferable
-            # to an informative error and much better than a confusing error
-            return {}
+        return state
 
     @staticmethod
     def _settings_restore_init_kwarg_names(
@@ -542,6 +705,7 @@ class BaseSettings(BaseModel):
         secrets_dir=None,
         protected_namespaces=('model_validate', 'model_dump', 'settings_customise_sources'),
         enable_decoding=True,
+        same_source_fields=(),
     )
 
 
